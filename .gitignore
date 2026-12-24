@@ -1,0 +1,15 @@
+node_modules/
+.env
+.env.*
+!.env.example
+contracts/artifacts/
+contracts/cache/
+contracts/types/
+web/.next/
+web/out/
+*.log
+.DS_Store
+tsconfig.tsbuildinfo
+next-env.d.ts
+archive/
+.live-round*.json
