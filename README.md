@@ -2,6 +2,8 @@
 
 Money that only moves together. Lock an amount with a secret condition ("take it only if we reach $5,000"). When a round closes, the contract finds the largest group whose conditions all hold, moves that group's money in one transaction, and refunds everyone else in private.
 
+**Try it: https://neverfirst.vercel.app** (the Practice page needs no wallet)
+
 An entry for the Zama track of the BNB Chain Privacy Hackathon. It runs on BNB Smart Chain testnet with test money, and nobody outside the project has reviewed the contract.
 
 ## What a round can do
