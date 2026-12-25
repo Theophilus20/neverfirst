@@ -6,13 +6,15 @@ import { formatUnits } from 'viem';
 import { Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AddMoney } from '@/components/AddMoney';
 import { Cover, Folds } from '@/components/Art';
+import { Badge } from '@/components/Badge';
 import { Choices } from '@/components/Choices';
-import { standOf } from '@/components/RoundCard';
+import { standOf, usePledges, type Stand } from '@/components/RoundCard';
+import { Suggested } from '@/components/Suggested';
 import { Arrived, Unfinished, withdrawSteps } from '@/components/Unfinished';
 import { Visible } from '@/components/Visible';
 import { explorer, isLocal } from '@/lib/config';
 import {
-  cashOut, chainTime, collect, dollars, explain, finishRound, getMoney, getPool, getPoolToken, getRound, getShares, hasPledged, holdsToken, isDelivered, isPool, loadKeys, readAmount, readResult,
+  cashOut, chainTime, collect, dollars, explain, finishRound, getMoney, getPool, getPoolToken, getRound, getShares, hasBadge, hasPledged, holdsToken, isDelivered, isPool, loadKeys, readAmount, readResult,
   REFUND_AFTER, sendPledge, State, takeTokenBack, usd,
   type Connection, type Money, type PoolToken, type Problem, type Result, type Round, type Withdrawn,
 } from '@/lib/fund';
@@ -51,6 +53,8 @@ function PledgeForm({ round, c, money, reload }: { round: Round; c: Connection; 
   const [amount, setAmount] = useState('');
   // With a single goal there is nothing to choose.
   const [step, setStep] = useState(round.goals.length === 1 ? 0 : undefined);
+  // The amount that turned out to be the whole private balance.
+  const [whole, setWhole] = useState<bigint>();
   const { run, busy, setBusy, status } = useRun();
   // `c` is a new object on every draw. The wallet is what matters.
   useEffect(() => loadKeys(c), [c.address]);
@@ -63,8 +67,8 @@ function PledgeForm({ round, c, money, reload }: { round: Round; c: Connection; 
     e.preventDefault();
     if (step === undefined) return;
     run(r.steps.encrypt, async () => {
-      await sendPledge(c, round, value, step, (s) => setBusy(r.steps[s]));
-      await reload();
+      if (await sendPledge(c, round, value, step, whole === value, (s) => setBusy(r.steps[s]))) await reload();
+      else setWhole(value);
     });
   };
   return (
@@ -76,7 +80,8 @@ function PledgeForm({ round, c, money, reload }: { round: Round; c: Connection; 
       </div>
       <Choices name="goal" legend={r.condition} hint={r.conditionHint} options={goals} value={step} onChange={setStep} disabled={!!busy} />
       {value >= round.minPledge && <p className="summary" role="status">{step === undefined ? r.pick : r.summary(dollars(value, lang), goals[step])}</p>}
-      <button className="button" disabled={!!busy || step === undefined || value < round.minPledge}>{r.send}</button>
+      {value > 0n && whole === value && <p className="problem" role="alert">{r.whole}</p>}
+      <button className="button" disabled={!!busy || step === undefined || value < round.minPledge}>{value > 0n && whole === value ? r.sendAll : r.send}</button>
       {status}
     </form>
   );
@@ -93,7 +98,7 @@ function TakeBack({ round, c, runner: { run, busy } }: { round: Round; c: Connec
 }
 
 /** What this wallet has to do with the round. `arrived`: its result was sent, so it can be read. */
-interface Mine { pledged: boolean; arrived: boolean; money: Money }
+interface Mine { pledged: boolean; arrived: boolean; badge: boolean; money: Money }
 
 function Outcome({ round, c, mine, runner, finish, reload }: { round: Round; c?: Connection; mine?: Mine; runner: Runner; finish(): void; reload(): Promise<void> }) {
   const { t, lang } = useText();
@@ -147,6 +152,7 @@ function Outcome({ round, c, mine, runner, finish, reload }: { round: Round; c?:
                 }); }}>
                   <div className="inline"><input aria-label={t.money.amount} className="short" type="number" max={formatUnits(result.shares, 6)} step="any" value={cash} onChange={(e) => setCash(e.target.value)} />
                     <button className="button" disabled={!!busy || !(Number(cash) > 0) || usd(cash || 0) > result.shares}>{r.cash}</button></div>
+                  <Suggested most={result.shares} onPick={setCash} disabled={!!busy} />
                   <p>{r.cashHint}</p>
                 </form>
               )}
@@ -156,6 +162,21 @@ function Outcome({ round, c, mine, runner, finish, reload }: { round: Round; c?:
         </div>
       )}
     </>
+  );
+}
+
+/** How many pledged, how many of them are real, and what the round asks for. */
+function Pledges({ round, stand }: { round: Round; stand: Stand }) {
+  const { t, lang } = useText();
+  const r = t.round;
+  const { real, text } = usePledges(round, stand);
+  const note = real === 'checking' ? `${r.realChecking} ` : real === 'failed' ? `${r.realFailed} ` : real < round.backers ? `${r.rest} ` : '';
+  return (
+    <p>
+      <strong>{text}</strong>{lang === 'zh' ? '。' : '. '}
+      {round.backers > 0 && note}
+      {r.atLeast(round.minBackers, dollars(round.minPledge, lang))}{round.onePerPerson && ` ${r.onePer}`}
+    </p>
   );
 }
 
@@ -185,8 +206,10 @@ function RoundPage({ param }: { param: string }) {
       setRound(next.state === State.None ? null : next);
       setOffline(undefined);
       if (address) {
-        const [pledged, money, arrived] = await Promise.all([hasPledged(next.id, address), getMoney(address), isDelivered(next.id, address).catch(() => next.delivered >= next.backers)]);
-        if (showing.current === address) setMine({ pledged, money, arrived });
+        const [pledged, money, arrived, badge] = await Promise.all([
+          hasPledged(next.id, address), getMoney(address), isDelivered(next.id, address).catch(() => next.delivered >= next.backers), !next.onePerPerson || hasBadge(address),
+        ]);
+        if (showing.current === address) setMine({ pledged, money, arrived, badge });
       } else setMine(undefined);
     } catch (error) {
       setOffline(explain(error));
@@ -244,12 +267,12 @@ function RoundPage({ param }: { param: string }) {
                 const position = round.goals.length - 1 - i;
                 return <div key={g} data-won={(stand === 'opened' && position === round.step - 1) || undefined} data-passed={(stand === 'opened' && position < round.step - 1) || undefined}>{dollars(g, lang)}</div>;
               })}
-              <p><strong>{t.card.backers(round.backers)}</strong> {r.atLeast(round.minBackers, dollars(round.minPledge, lang))}</p>
+              <Pledges round={round} stand={stand} />
             </section>
             <section className="panel">
               {stand === 'open' && !c && <p className="lead">{t.ui.connectFirst}</p>}
               {stand === 'open' && c && !mine && <p>{t.ui.loading}</p>}
-              {stand === 'open' && c && mine && (mine.pledged ? <><h2>{r.sent}</h2><p>{r.sentText}</p></> : own ? <p>{r.own}</p> : <PledgeForm key={c.address} round={round} c={c} money={mine.money} reload={load} />)}
+              {stand === 'open' && c && mine && (mine.pledged ? <><h2>{r.sent}</h2><p>{r.sentText}</p></> : own ? <p>{r.own}</p> : !mine.badge ? <Badge connection={c} onReady={load} /> : <PledgeForm key={c.address} round={round} c={c} money={mine.money} reload={load} />)}
               {(stand === 'ready' || stand === 'counting') && (
                 <>
                   <h2>{r.finishTitle}</h2><p>{r.finishText}</p>

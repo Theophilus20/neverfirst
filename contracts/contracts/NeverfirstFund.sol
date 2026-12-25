@@ -8,6 +8,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {IConfidentialUSDC} from "./interfaces/IConfidentialUSDC.sol";
 import {IPairFactory, IPair} from "./interfaces/IPancake.sol";
+import {IPersonBadge} from "./interfaces/IPersonBadge.sol";
 import {PoolShares} from "./PoolShares.sol";
 import {RoundFactory} from "./RoundFactory.sol";
 
@@ -53,6 +54,9 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
         uint256 poolTokenAmount;
         /// Optional private link, encrypted with the room key.
         bytes roomBox;
+        /// Every backer needs a badge that each person can have only one of. The organiser
+        /// needs one too, and it counts as used, so they can't join from another wallet.
+        bool onePerPerson;
     }
 
     struct Round {
@@ -66,10 +70,14 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
         address poolToken;
         uint32 delivered;
         bool tokenReturned;
+        uint32 realPledges;
+        bool counted;
+        bool onePerPerson;
         uint256 poolTokenAmount;
         bytes32 unwrapId;
         PoolShares shares;
         euint8 encStep;
+        euint32 encRealPledges;
         euint64 encTotal;
         euint256 roomKey;
         uint64[] goals;
@@ -99,13 +107,20 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
         State state;
         uint8 minBackers;
         uint8 step;
+        /// Wallets that pledged. Some of these pledges may be empty.
         uint32 backers;
+        /// Pledges that held the smallest amount or more. Recorded once `counted` is true.
+        /// Before that, anyone can decrypt `encRealPledges`, which is new after every pledge.
+        uint32 realPledges;
+        bool counted;
+        bool onePerPerson;
         uint32 delivered;
         uint64[] goals;
         string title;
         string about;
         bytes roomBox;
         bytes32 encStep;
+        bytes32 encRealPledges;
         bytes32 unwrapId;
         bytes32 encTotal;
     }
@@ -114,6 +129,9 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
     /// @dev With fewer backers the opening itself would show who paid what.
     uint256 public constant MIN_BACKERS = 3;
     uint256 public constant MAX_DURATION = 60 days;
+    /// @dev Someone who cancels a Binance badge can get a new one, for another wallet, after
+    ///      72 hours. A round that needs badges is never open for longer than that.
+    uint256 public constant MAX_BADGE_DURATION = 72 hours;
     /// @dev If a result is never published, everyone can be refunded after this.
     uint256 public constant RESCUE_DELAY = 7 days;
     uint8 private constant NO = 255;
@@ -126,6 +144,9 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
     IPairFactory public immutable pairFactory;
     /// @notice Makes pool shares, and tokens whose supply is known to be fixed.
     RoundFactory public immutable factory;
+    /// @notice Shows that a wallet belongs to one identified person. On mainnet this is
+    ///         Binance's BAB badge. On testnet it is a stand-in that any wallet can take.
+    IPersonBadge public immutable badge;
 
     uint256 public roundCount;
     mapping(uint256 roundId => Round) private _rounds;
@@ -133,10 +154,13 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
     /// @notice Whether a backer has been sent their result.
     mapping(uint256 roundId => mapping(address wallet => bool)) public isDelivered;
     mapping(address wallet => uint256[]) private _pledgedTo;
+    /// @notice Whether a badge has already been used in a round, by its organiser or a backer.
+    mapping(uint256 roundId => mapping(uint256 badgeId => bool)) public isBadgeUsed;
 
     event RoundCreated(uint256 indexed roundId, address indexed organiser, string title);
     event Pledged(uint256 indexed roundId, address indexed wallet);
-    event Settled(uint256 indexed roundId, bytes32 encStep);
+    event Settled(uint256 indexed roundId, bytes32 encStep, bytes32 encRealPledges);
+    event Counted(uint256 indexed roundId, uint32 realPledges);
     event Opened(uint256 indexed roundId, uint64 goal);
     event PoolOpened(uint256 indexed roundId, address pair, address shares, uint256 plainAmount);
     event NotOpened(uint256 indexed roundId);
@@ -155,13 +179,16 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
     error NothingToReturn();
     error MoreGasNeeded();
     error OnlySelf();
+    error NoBadge();
+    error BadgeUsed();
 
-    constructor(IConfidentialUSDC token_, IPairFactory pairFactory_, RoundFactory factory_) {
+    constructor(IConfidentialUSDC token_, IPairFactory pairFactory_, RoundFactory factory_, IPersonBadge badge_) {
         token = token_;
         plainToken = IERC20(token_.underlying());
         _rate = token_.rate();
         pairFactory = pairFactory_;
         factory = factory_;
+        badge = badge_;
     }
 
     function createRound(
@@ -191,6 +218,11 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
         r.title = n.title;
         r.about = n.about;
         _setGoals(r, n.goals);
+        if (n.onePerPerson) {
+            if (n.closesAt > block.timestamp + MAX_BADGE_DURATION) revert BadClosingTime();
+            r.onePerPerson = true;
+            _useBadge(roundId, msg.sender);
+        }
 
         if (n.roomBox.length != 0) {
             r.roomBox = n.roomBox;
@@ -230,10 +262,24 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
         r.poolTokenAmount = IERC20(poolToken).balanceOf(address(this)) - before;
     }
 
+    /// @dev The badge's number is marked, not the wallet, so moving it to another wallet
+    ///      doesn't help.
+    function _useBadge(uint256 roundId, address wallet) private {
+        uint256 badgeId;
+        try badge.tokenIdOf(wallet) returns (uint256 found) {
+            badgeId = found;
+        } catch {}
+        if (badgeId == 0) revert NoBadge();
+        if (isBadgeUsed[roundId][badgeId]) revert BadgeUsed();
+        isBadgeUsed[roundId][badgeId] = true;
+    }
+
     /// @notice Lock an encrypted amount with an encrypted condition. Needs this
     ///         contract to be an operator of the wallet's confidential USDC.
     /// @param encStep position of the smallest goal the backer accepts. Any
     ///        value past the last goal means "never", so the money comes back.
+    /// @dev   Anyone can decrypt how many pledges are real so far, so an empty one shows at
+    ///        once. Amounts, conditions and the money raised stay secret.
     function pledge(
         uint256 roundId,
         externalEuint64 encAmount,
@@ -246,6 +292,7 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
         if (msg.sender == r.organiser || msg.sender == r.recipient) revert OwnRound();
         Pledge storage p = _pledges[roundId][msg.sender];
         if (FHE.isInitialized(p.amount)) revert AlreadyPledged();
+        if (r.onePerPerson) _useBadge(roundId, msg.sender);
 
         euint64 amount = FHE.fromExternal(encAmount, inputProof);
         FHE.allowTransient(amount, address(token));
@@ -280,9 +327,15 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
             FHE.allowThis(r.money[i]);
             FHE.allowThis(r.people[i]);
         }
+        // Every real pledge accepts the last goal, so its tally counts them all.
+        r.encRealPledges = r.people[count - 1];
+        FHE.makePubliclyDecryptable(r.encRealPledges);
     }
 
     /// @notice Find the largest goal that works. Anyone may call this after closing.
+    /// @dev    That goal becomes public. How many pledges were real is public already.
+    ///         How many people were in the group stays secret, unless the last goal
+    ///         is the one that was reached: then every real pledge was in it.
     function settle(uint256 roundId) external {
         Round storage r = _rounds[roundId];
         if (r.state != State.Open) revert WrongState(r.state);
@@ -298,21 +351,37 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
             step = FHE.select(passes, FHE.asEuint8(uint8(i + 1)), step);
             total = FHE.select(passes, r.money[i], total);
         }
+        euint32 realPledges = r.people[count - 1];
         r.encStep = step;
         r.encTotal = total;
+        r.encRealPledges = realPledges;
         FHE.allowThis(step);
         FHE.allowThis(total);
         FHE.makePubliclyDecryptable(step);
+        FHE.makePubliclyDecryptable(realPledges);
 
-        emit Settled(roundId, FHE.toBytes32(step));
+        emit Settled(roundId, FHE.toBytes32(step), FHE.toBytes32(realPledges));
     }
 
     /// @notice Record the result with the proof from the decryption network,
     ///         and send the money on its way.
-    function publish(uint256 roundId, uint8 step, bytes calldata decryptionProof) external nonReentrant {
+    /// @param decryptionProof one proof for both numbers: `encStep`, then `encRealPledges`.
+    function publish(
+        uint256 roundId,
+        uint8 step,
+        uint32 realPledges,
+        bytes calldata decryptionProof
+    ) external nonReentrant {
         Round storage r = _rounds[roundId];
         if (r.state != State.Settled) revert WrongState(r.state);
-        _checkProof(FHE.toBytes32(r.encStep), abi.encode(step), decryptionProof);
+        bytes32[] memory handles = new bytes32[](2);
+        handles[0] = FHE.toBytes32(r.encStep);
+        handles[1] = FHE.toBytes32(r.encRealPledges);
+        FHE.checkSignatures(handles, abi.encode(step, realPledges), decryptionProof);
+
+        r.realPledges = realPledges;
+        r.counted = true;
+        emit Counted(roundId, realPledges);
 
         if (step == 0) {
             _refundAll(roundId, r);
@@ -337,7 +406,9 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
     function openPool(uint256 roundId, uint64 total, bytes calldata decryptionProof) external nonReentrant {
         Round storage r = _rounds[roundId];
         if (r.state != State.Unwrapping) revert WrongState(r.state);
-        _checkProof(r.unwrapId, abi.encode(total), decryptionProof);
+        bytes32[] memory handles = new bytes32[](1);
+        handles[0] = r.unwrapId;
+        FHE.checkSignatures(handles, abi.encode(total), decryptionProof);
         // Someone else may already have finished the unwrap for us.
         if (token.unwrapRequester(r.unwrapId) != address(0)) {
             token.finalizeUnwrap(r.unwrapId, total, decryptionProof);
@@ -448,12 +519,6 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
         token.confidentialTransfer(wallet, amount);
     }
 
-    function _checkProof(bytes32 handle, bytes memory clear, bytes calldata proof) private {
-        bytes32[] memory handles = new bytes32[](1);
-        handles[0] = handle;
-        FHE.checkSignatures(handles, clear, proof);
-    }
-
     function getRound(uint256 roundId) external view returns (RoundView memory v) {
         Round storage r = _rounds[roundId];
         v.organiser = r.organiser;
@@ -467,12 +532,16 @@ contract NeverfirstFund is ZamaBscConfig, ReentrancyGuardTransient {
         v.minBackers = r.minBackers;
         v.step = r.step;
         v.backers = uint32(r.backers.length);
+        v.realPledges = r.realPledges;
+        v.counted = r.counted;
+        v.onePerPerson = r.onePerPerson;
         v.delivered = r.delivered;
         v.goals = r.goals;
         v.title = r.title;
         v.about = r.about;
         v.roomBox = r.roomBox;
         v.encStep = euint8.unwrap(r.encStep);
+        v.encRealPledges = euint32.unwrap(r.encRealPledges);
         v.unwrapId = r.unwrapId;
         v.encTotal = euint64.unwrap(r.encTotal);
     }

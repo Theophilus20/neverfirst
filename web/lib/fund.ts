@@ -3,10 +3,10 @@ import { bscTestnet as zamaBscTestnet, hardhat as zamaHardhat } from '@zama-fhe/
 import { createConfig } from '@zama-fhe/sdk/viem';
 import { web } from '@zama-fhe/sdk/web';
 import {
-  BaseError, ContractFunctionRevertedError, parseAbi, parseEther, parseEventLogs, parseUnits, TransactionReceiptNotFoundError, zeroAddress,
+  BaseError, ContractFunctionRevertedError, createWalletClient, http, parseAbi, parseEther, parseEventLogs, parseUnits, TransactionReceiptNotFoundError, zeroAddress,
   type Abi, type Address, type EIP1193Provider, type Hex, type WalletClient,
 } from 'viem';
-import { factoryAbi, fundAbi, sharesAbi } from './abi';
+import { badgeAbi, factoryAbi, fundAbi, sharesAbi } from './abi';
 import { chain, contractAddress, hiddenRounds, isLocal, rpcUrl } from './config';
 import { openRoom, sealRoom } from './room';
 import { storage } from './storage';
@@ -17,6 +17,8 @@ export const MIN_BACKERS = 3;
 export const MAX_GOALS = 8;
 /** Without a result for this many seconds after closing, anyone can turn a round into a refund. */
 export const REFUND_AFTER = 7 * 86_400;
+/** A round that needs badges closes before someone could replace a cancelled badge, which takes 72 hours. */
+export const LONGEST_WITH_BADGES = 72 * 3600;
 /** Any position past the last goal means "never take it". */
 export const NEVER = 255;
 /** Keeps each delivery well inside the network's computation limits. */
@@ -93,17 +95,22 @@ const localChain = {
   verifyingContractAddressInputVerification: '0x6189F6c0c3E40B4a3c72ec86262295D78d845297',
 } as const;
 
+function makeSdk(walletClient: WalletClient, ethereum?: EIP1193Provider) {
+  // Nothing about a decryption is kept after the tab closes, and no usage data is sent.
+  const shared = { publicClient, walletClient, ethereum, storage: memoryStorage, telemetry: false };
+  return new ZamaSDK(isLocal
+    ? createConfig({ ...shared, chains: [localChain], relayers: { [zamaHardhat.id]: cleartext() } })
+    : createConfig({ ...shared, chains: [{ ...zamaBscTestnet, network: rpcUrl }], relayers: { [zamaBscTestnet.id]: web() } }));
+}
 let cached: { address: Address; provider: EIP1193Provider; sdk: ZamaSDK } | undefined;
 function sdkFor({ address, wallet, provider }: Connection): ZamaSDK {
   if (cached?.address === address && cached.provider === provider) return cached.sdk;
-  // Nothing about a decryption is kept after the tab closes, and no usage data is sent.
-  const shared = { publicClient, walletClient: wallet, ethereum: provider, storage: memoryStorage, telemetry: false };
-  const config = isLocal
-    ? createConfig({ ...shared, chains: [localChain], relayers: { [zamaHardhat.id]: cleartext() } })
-    : createConfig({ ...shared, chains: [{ ...zamaBscTestnet, network: rpcUrl }], relayers: { [zamaBscTestnet.id]: web() } });
-  cached = { address, provider, sdk: new ZamaSDK(config) };
+  cached = { address, provider, sdk: makeSdk(wallet, provider) };
   return cached.sdk;
 }
+/** For what everyone may read. It has no account, so visitors need no wallet. */
+let visitor: ZamaSDK | undefined;
+const visitorSdk = () => (visitor ??= makeSdk(createWalletClient({ chain, transport: http(rpcUrl) })));
 
 /** Fetches the 5 MB of encryption keys while someone is still filling in a form. A failure shows up later, when they send it. */
 export const loadKeys = (c: Connection) => {
@@ -201,6 +208,44 @@ export async function hasPledged(id: bigint, wallet: Address) {
   const p = await publicClient.readContract({ ...fund(), functionName: 'getPledge', args: [id, wallet] });
   return p.amount !== ZERO;
 }
+/* How many pledges are real */
+
+const READING_AT_ONCE = 3;
+let reading = 0;
+const queue: (() => void)[] = [];
+const counts = new Map<Hex, Promise<number>>();
+async function readCount(handle: Hex) {
+  if (reading >= READING_AT_ONCE) await new Promise<void>((next) => queue.push(next));
+  reading++;
+  try {
+    const { values: [real] } = await decryptInPublic(visitorSdk(), [handle], 2);
+    return Number(real);
+  } finally {
+    reading--;
+    queue.shift()?.();
+  }
+}
+/** Every pledge makes a new encrypted count that anyone may read. A count never changes, so each is read only once. */
+export async function countReal(round: Round): Promise<number> {
+  if (round.counted) return round.realPledges;
+  const handle = round.encRealPledges;
+  if (handle === ZERO) return 0;
+  const known = counts.get(handle) ?? readCount(handle);
+  counts.set(handle, known);
+  known.catch(() => counts.delete(handle));
+  return known;
+}
+
+/* One person, one pledge */
+
+const getBadge = async () => ({ address: await publicClient.readContract({ ...fund(), functionName: 'badge' }), abi: badgeAbi }) as const;
+export const hasBadge = async (wallet: Address) => (await publicClient.readContract({ ...(await getBadge()), functionName: 'balanceOf', args: [wallet] })) > 0n;
+/** Only the test badge can be taken like this. Binance hands out the real one itself. */
+export async function takeBadge(c: Connection) {
+  await send(c, (await getBadge()).address, badgeAbi, 'claim', []);
+  await until(() => hasBadge(c.address));
+}
+
 /** Whether this wallet's result has been sent, so it can be read. */
 export const isDelivered = (id: bigint, wallet: Address) => publicClient.readContract({ ...fund(), functionName: 'isDelivered', args: [id, wallet] });
 /** Time on the chain, which decides when a round closes. */
@@ -362,16 +407,16 @@ async function withdraw(c: Connection, kind: Started['kind'], at: Address, funct
 }
 /** Makes the second payment, unless someone else does it first. */
 async function payOut(c: Connection, w: Request, onStep: (step: WithdrawStep) => void): Promise<Withdrawn> {
-  const payment = decryptInPublic(c, w.id);
+  const payment = decryptInPublic(sdkFor(c), [w.id]);
   const by = await unlessDone(async (how) => {
-    const { value, proof } = await payment;
+    const { values: [value], proof } = await payment;
     if (value === 0n) return;
     if (w.kind === 'dollars') {
       await pause(w.since + PAID_FOR_YOU - Date.now());
       await send(c, w.at, wrapperAbi, 'finalizeUnwrap', [w.id, value, proof], how);
     } else await send(c, w.at, sharesAbi, 'finishCashOut', [w.id, value, proof], how);
   }, () => isPaid(w), () => onStep('again'));
-  const { value } = await payment;
+  const { values: [value] } = await payment;
   forget(w.hash);
   // Taking out more than the private balance takes nothing. Nobody can know that before it is decrypted.
   if (value === 0n) throw new Error('NotEnough');
@@ -408,7 +453,7 @@ export async function getUnfinished(c: Connection, at?: string) {
     const request = 'id' in w ? w : await findRequest(w);
     if (!request) return;
     if (await isPaid(request)) {
-      const { value } = await decryptInPublic(c, request.id);
+      const { values: [value] } = await decryptInPublic(sdkFor(c), [request.id]);
       if (forget(w.hash)) paid.push({ kind: w.kind, amount: value, cancel: false });
     } else left.push({ ...request, state: w.kind === 'dollars' && Date.now() - w.since < PAID_FOR_YOU ? 'coming' : 'waiting' });
   }));
@@ -424,14 +469,24 @@ export async function finishWithdrawal(c: Connection, w: Unfinished): Promise<Wi
   }
 }
 
-async function decryptInPublic(c: Connection, handle: Hex) {
+/** Zama's library puts the reason several layers deep. */
+function causes(error: unknown, depth = 5): string {
+  if (!error || !depth) return '';
+  const { cause } = error as { cause?: unknown };
+  return `${String(error)} ${causes(cause, depth - 1)}`;
+}
+/** Zama gave up on a decryption, which it only does after waiting a minute and a half. */
+const isZamaSlow = (error: unknown) => /not ready for decryption|readiness_check|response_timed_out/i.test(causes(error));
+
+/** One proof covers all the numbers, in this order. */
+async function decryptInPublic(sdk: ZamaSDK, handles: Hex[], tries = 4) {
   for (let attempt = 1; ; attempt++) {
     try {
-      const { clearValues, decryptionProof } = await sdkFor(c).decryption.decryptPublicValues([handle]);
-      return { value: BigInt(clearValues[handle] as bigint), proof: decryptionProof };
+      const { clearValues, decryptionProof } = await sdk.decryption.decryptPublicValues(handles);
+      return { values: handles.map((h) => BigInt(clearValues[h] as bigint)), proof: decryptionProof };
     } catch (error) {
       // The key holders may not have seen the last block yet.
-      if (attempt === 4) throw error;
+      if (attempt === tries || isZamaSlow(error)) throw error;
       await pause(2000 * attempt);
     }
   }
@@ -450,6 +505,7 @@ export interface Draft {
   poolToken?: Address;
   poolTokenAmount?: bigint;
   link?: string;
+  onePerPerson: boolean;
 }
 export async function createRound(c: Connection, d: Draft): Promise<bigint> {
   let key: Hex = ZERO;
@@ -465,10 +521,12 @@ export async function createRound(c: Connection, d: Draft): Promise<bigint> {
     const allowance = await publicClient.readContract({ address: d.poolToken, abi: erc20Abi, functionName: 'allowance', args: [c.address, fund().address] });
     if (allowance < amount) await send(c, d.poolToken, erc20Abi, 'approve', [fund().address, amount]);
   }
-  const closesAt = BigInt((await chainTime()) + d.durationSeconds);
+  // A server that is a block behind would find exactly 72 hours too long.
+  const seconds = d.onePerPerson ? Math.min(d.durationSeconds, LONGEST_WITH_BADGES - 60) : d.durationSeconds;
+  const closesAt = BigInt((await chainTime()) + seconds);
   const receipt = await sendFund(c, 'createRound', [{
     title: d.title, about: d.about, closesAt, goals: d.goals, minPledge: d.minPledge, minBackers: d.minBackers,
-    recipient: d.recipient ?? zeroAddress, poolToken: d.poolToken ?? zeroAddress, poolTokenAmount: amount, roomBox,
+    recipient: d.recipient ?? zeroAddress, poolToken: d.poolToken ?? zeroAddress, poolTokenAmount: amount, roomBox, onePerPerson: d.onePerPerson,
   }, key, proof]);
   const [event] = parseEventLogs({ abi: fundAbi, eventName: 'RoundCreated', logs: receipt.logs });
   return event.args.roundId;
@@ -482,12 +540,16 @@ export async function makeToken(c: Connection, name: string, symbol: string): Pr
 }
 
 export type PledgeStep = 'check' | 'allow' | 'encrypt' | 'confirm';
-export async function sendPledge(c: Connection, round: Round, amount: bigint, step: number, onStep: (step: PledgeStep) => void) {
+/** Returns false, and sends nothing, when the pledge is the whole private balance and `all` doesn't allow that. */
+export async function sendPledge(c: Connection, round: Round, amount: bigint, step: number, all: boolean, onStep: (step: PledgeStep) => void) {
   const { token } = await getTokens();
   const money = await getMoney(c.address);
   // Pledging more than the private balance would lock nothing. The contract can't tell anyone, and a wallet pledges only once.
   onStep('check');
-  if ((await readPrivateBalance(c, money)) < amount) throw new Error('NotEnough');
+  const balance = await readPrivateBalance(c, money);
+  if (balance < amount) throw new Error('NotEnough');
+  // The amount that was turned private is public, so pledging all of it is easy to guess.
+  if (balance === amount && !all) return false;
   if (!money.ready) {
     onStep('allow');
     // Lets this contract move the encrypted amounts you send it, for one day.
@@ -501,6 +563,7 @@ export async function sendPledge(c: Connection, round: Round, amount: bigint, st
   });
   onStep('confirm');
   await sendFund(c, 'pledge', [round.id, encryptedValues[0], encryptedValues[1], inputProof]);
+  return true;
 }
 
 /* Finishing */
@@ -571,14 +634,14 @@ export async function finishRound(c: Connection, id: bigint, onStep: (step: Fini
   if (round.state === State.Settled) {
     onStep('decrypt');
     await take('publish', async (how) => {
-      const { value, proof } = await decryptInPublic(c, round.encStep);
-      await sendFund(c, 'publish', [id, Number(value), proof], how);
+      const { values: [step, realPledges], proof } = await decryptInPublic(sdkFor(c), [round.encStep, round.encRealPledges]);
+      await sendFund(c, 'publish', [id, Number(step), Number(realPledges), proof], how);
     }, reached((r) => r.state !== State.Settled));
   }
   if (round.state === State.Unwrapping) {
     onStep('pool');
     await take('pool', async (how) => {
-      const { value, proof } = await decryptInPublic(c, round.unwrapId);
+      const { values: [value], proof } = await decryptInPublic(sdkFor(c), [round.unwrapId]);
       await sendFund(c, 'openPool', [id, value, proof], { ...how, gas: POOL_GAS });
     }, reached((r) => r.state !== State.Unwrapping));
   }
@@ -644,10 +707,10 @@ export async function cashOut(c: Connection, round: Round, amount: bigint, onSte
 /* Problems, in words */
 
 export type Problem =
-  | 'rejected' | 'pending' | 'noWallet' | 'noContract' | 'noFunds' | 'notEnough' | 'closed' | 'pledged' | 'own' | 'open' | 'busy' | 'cannotReceive' | 'poolExists' | 'tokenAmount' | 'network' | 'unknown';
+  | 'rejected' | 'pending' | 'noWallet' | 'noContract' | 'noFunds' | 'notEnough' | 'closed' | 'pledged' | 'own' | 'open' | 'busy' | 'cannotReceive' | 'poolExists' | 'tokenAmount' | 'noBadge' | 'badgeUsed' | 'zamaSlow' | 'network' | 'unknown';
 const REVERTS: Record<string, Problem> = {
   RoundClosed: 'closed', AlreadyPledged: 'pledged', OwnRound: 'own', RoundStillOpen: 'open', WrongState: 'busy', NothingToDeliver: 'busy', NothingToReturn: 'busy',
-  PoolExists: 'poolExists', ERC20InsufficientBalance: 'tokenAmount',
+  PoolExists: 'poolExists', ERC20InsufficientBalance: 'tokenAmount', NoBadge: 'noBadge', BadgeUsed: 'badgeUsed',
 };
 export function explain(error: unknown): Problem {
   console.error(error, (error as Error)?.cause ?? '');
@@ -657,7 +720,7 @@ export function explain(error: unknown): Problem {
   }
   // Long hexadecimal data can contain any number, so it is left out.
   const { name, message, code, cause } = (error ?? {}) as Error & { code?: number };
-  const text = `${name} ${code} ${message} ${String(cause ?? '')}`.replace(/0x[0-9a-f]+/gi, '');
+  const text = `${name} ${code} ${message} ${causes(cause)}`.replace(/0x[0-9a-f]+/gi, '');
   // Zama's server can reject a request too, and that isn't the person's doing.
   if (/user (rejected|denied)|UserRejected|SigningRejected|CancelledInWallet|\b4001\b/i.test(text)) return 'rejected';
   if (/already pending|-32002/i.test(text)) return 'pending';
@@ -667,6 +730,7 @@ export function explain(error: unknown): Problem {
   if (/NotEnough/.test(text)) return 'notEnough';
   if (/CannotReceive/.test(text)) return 'cannotReceive';
   if (/insufficient funds|exceeds the balance/i.test(text)) return 'noFunds';
+  if (isZamaSlow(error)) return 'zamaSlow';
   if (/fetch|network|timeout|relayer|\b429\b/i.test(text)) return 'network';
   return 'unknown';
 }

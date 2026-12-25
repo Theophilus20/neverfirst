@@ -27,13 +27,15 @@ export const pairAbi = parseAbi([
 const factoryAbi = parseAbi(['function getPair(address, address) view returns (address)', 'function createPair(address, address) returns (address)']);
 const pairFactoryCode = createRequire(import.meta.url)('@uniswap/v2-core/build/UniswapV2Factory.json');
 
-export async function setup(people = 0) {
+/** `badgeAddress`: another badge than the stand-in that the testnet uses. */
+export async function setup(people = 0, badgeAddress?: Address) {
   const usdc = await viem.deployContract('PlayToken', ['USD Coin', 'USDC', 6]);
   const token = await viem.deployContract('LocalConfidentialUSDC', [usdc.address]);
   const hash = await organiser.deployContract({ abi: pairFactoryCode.abi, bytecode: `0x${pairFactoryCode.bytecode}`, args: [zeroAddress] });
   const factory = (await client.waitForTransactionReceipt({ hash })).contractAddress!;
   const maker = await viem.deployContract('RoundFactory');
-  const fund = await viem.deployContract('NeverfirstFund', [token.address, factory, maker.address]);
+  const badge = badgeAddress ?? (await viem.deployContract('TestBadge')).address;
+  const fund = await viem.deployContract('NeverfirstFund', [token.address, factory, maker.address, badge]);
   const s = { usdc, token, factory, maker, fund };
   for (const w of backers.slice(0, people)) await ready(s, w);
   return s;
@@ -50,17 +52,19 @@ export async function ready(s: Pick<Setup, 'usdc' | 'token' | 'fund'>, w: Wallet
   await s.token.write.setOperator([s.fund.address, 2 ** 40], { account });
 }
 
-export type Options = Partial<{ goals: bigint[]; minBackers: number; minPledge: bigint; recipient: Address; poolToken: Address; poolTokenAmount: bigint; roomBox: Hex; closesIn: number; title: string; about: string }>;
+export type Options = Partial<{ goals: bigint[]; minBackers: number; minPledge: bigint; recipient: Address; poolToken: Address; poolTokenAmount: bigint; roomBox: Hex; closesIn: number; closesAt: bigint; at: bigint; title: string; about: string; onePerPerson: boolean }>;
 export const ROOM_KEY = 0x5ec2e7n << 200n;
 
 export async function create(s: Setup, o: Options = {}) {
-  const closesAt = BigInt((await networkHelpers.time.latest()) + (o.closesIn ?? 3600));
+  const closesAt = o.closesAt ?? BigInt((await networkHelpers.time.latest()) + (o.closesIn ?? 3600));
   let key: Hex = `0x${'0'.repeat(64)}`;
   let proof: Hex = '0x';
   if (o.roomBox) {
     const enc = await fhevm.helpers.encryptUint256({ value: ROOM_KEY, contractAddress: s.fund.address, userAddress: organiser.account.address });
     [key, proof] = [enc.externalEuint256, enc.inputProof];
   }
+  // The exact second in which the round is made.
+  if (o.at) await networkHelpers.time.setNextBlockTimestamp(o.at);
   const hash = await s.fund.write.createRound([
     {
       title: o.title ?? 'New court lights',
@@ -73,6 +77,7 @@ export async function create(s: Setup, o: Options = {}) {
       poolToken: o.poolToken ?? zeroAddress,
       poolTokenAmount: o.poolTokenAmount ?? 0n,
       roomBox: o.roomBox ?? '0x',
+      onePerPerson: o.onePerPerson ?? false,
     },
     key,
     proof,
@@ -128,13 +133,25 @@ export async function publicProof64(handle: Hex) {
   return { value: BigInt(r.clearValue as never), proof: r.checkSignaturesArgs.decryptionProof as Hex };
 }
 
+/** How many pledges are real so far. Anyone can read this while the round is open. */
+export async function liveCount(s: Setup, id: bigint) {
+  const { encRealPledges } = await s.fund.read.getRound([id]);
+  return Number(await fhevm.helpers.decryptPublicUint32({ euint32: encRealPledges } as never));
+}
+
+/** The two numbers a round opens to everyone, with one proof for both. */
+export async function publicResult(s: Setup, id: bigint) {
+  const { encStep, encRealPledges } = await s.fund.read.getRound([id]);
+  const r = await fhevm.client.decryptPublicValuesWithSignatures({ encryptedValues: [encStep, encRealPledges] } as never);
+  const [step, real] = r.clearValues.map((v) => Number(v.value));
+  return { step, real, proof: r.checkSignaturesArgs.decryptionProof as Hex };
+}
+
 export async function finish(s: Setup, id: bigint, closesAt: bigint, batch = 6) {
   if ((await networkHelpers.time.latest()) <= Number(closesAt)) await networkHelpers.time.increaseTo(closesAt + 1n);
   await s.fund.write.settle([id]);
-  const { encStep } = await s.fund.read.getRound([id]);
-  const r = await fhevm.helpers.decryptPublicUint8WithSignatures({ euint8: encStep } as never);
-  const step = Number(r.clearValue);
-  await s.fund.write.publish([id, step, r.checkSignaturesArgs.decryptionProof as Hex]);
+  const { step, real, proof } = await publicResult(s, id);
+  await s.fund.write.publish([id, step, real, proof]);
   if ((await s.fund.read.getRound([id])).state === State.Unwrapping) {
     const { unwrapId } = await s.fund.read.getRound([id]);
     const total = await publicProof64(unwrapId);

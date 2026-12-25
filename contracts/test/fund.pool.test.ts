@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import { parseUnits } from 'viem';
-import { assert, backers, balance, client, create, createPair, deliver, FALSE_PROOF, fhevm, finish, NO, networkHelpers, organiser, outsider, pairAbi, pairOf, permissionsSince, pledge, publicProof64, read64, setup, START, State, usd, viem } from './fund.setup.js';
+import { assert, backers, balance, client, create, createPair, deliver, FALSE_PROOF, fhevm, finish, NO, networkHelpers, organiser, outsider, pairAbi, pairOf, permissionsSince, pledge, publicProof64, publicResult, read64, setup, START, State, usd, viem } from './fund.setup.js';
 
 const SUPPLY = parseUnits('10000', 18);
 async function poolRound(people: number, tokenName: 'PlayToken' | 'StuckToken' = 'PlayToken') {
@@ -18,7 +18,11 @@ describe('Fund: opening a PancakeSwap pool', () => {
     const start = (await client.getBlockNumber()) + 1n;
     const { s, coin, id, closesAt } = await poolRound(5);
     const plan: [number, number][] = [[200, 0], [150, 0], [50, 0], [100, 1], [400, NO]];
-    for (const [i, [a, step]] of plan.entries()) await pledge(s, id, backers[i], usd(a), step);
+    const counts: string[] = [];
+    for (const [i, [a, step]] of plan.entries()) {
+      await pledge(s, id, backers[i], usd(a), step);
+      counts.push((await s.fund.read.getRound([id])).encRealPledges);
+    }
     assert.equal(await finish(s, id, closesAt), 1);
     const r = await s.fund.read.getRound([id]);
     assert.equal(r.state, State.Opened);
@@ -48,11 +52,11 @@ describe('Fund: opening a PancakeSwap pool', () => {
     await viem.assertions.revertWithCustomError(shares.write.finishCashOut([event.args.requestId!, value, proof]), shares, 'UnknownRequest');
     assert.equal(await read64(await shares.read.confidentialBalanceOf([w.account.address]), shares.address, w), usd(100));
 
-    // From start to end, only the backers got to read anything of their own, and three numbers became public.
+    // From start to end, only the backers got to read anything of their own. These are all the numbers that became public.
     const { readers, everyone } = await permissionsSince(start);
     const contracts = [s.fund, s.token, shares].map((c) => c.address.toLowerCase());
     assert.deepEqual(readers.filter((a) => !contracts.includes(a)), backers.slice(0, 5).map((b) => b.account.address.toLowerCase()).sort());
-    assert.deepEqual(everyone, [r.encStep, r.unwrapId, event.args.requestId], 'the goal, the money for the pool, and the cash-out');
+    assert.deepEqual(everyone, [...counts, r.encStep, counts[4], r.unwrapId, event.args.requestId], 'the number of real pledges, the goal, the money for the pool, and the cash-out');
   });
 
   it('cannot cash out more shares than a wallet holds', async () => {
@@ -132,9 +136,8 @@ describe('Fund: opening a PancakeSwap pool', () => {
     for (const w of backers.slice(0, 3)) await pledge(s, id, w, usd(100), 0);
     await networkHelpers.time.increaseTo(closesAt + 1n);
     await s.fund.write.settle([id]);
-    const { encStep } = await s.fund.read.getRound([id]);
-    const step = await fhevm.helpers.decryptPublicUint8WithSignatures({ euint8: encStep } as never);
-    await s.fund.write.publish([id, 1, step.checkSignaturesArgs.decryptionProof]);
+    const result = await publicResult(s, id);
+    await s.fund.write.publish([id, 1, result.real, result.proof]);
     const { unwrapId } = await s.fund.read.getRound([id]);
     const { value, proof } = await publicProof64(unwrapId);
     const refused = (p: Promise<unknown>) => viem.assertions.revertWithCustomError(p as never, s.fund, 'WrongState');

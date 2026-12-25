@@ -29,14 +29,14 @@ const PATIENCE = { timeout: 150_000 };
 const usd = (n) => BigInt(n) * 1_000_000n;
 const contracts = fileURLToPath(new URL('../../contracts/', import.meta.url));
 const artifact = async (path) => JSON.parse(await readFile(`${contracts}artifacts/contracts/${path}.json`, 'utf8'));
-const [Fund, Factory, Shares] = await Promise.all([
-  'NeverfirstFund.sol/NeverfirstFund', 'RoundFactory.sol/RoundFactory', 'PoolShares.sol/PoolShares',
+const [Fund, Factory, Shares, Badge] = await Promise.all([
+  'NeverfirstFund.sol/NeverfirstFund', 'RoundFactory.sol/RoundFactory', 'PoolShares.sol/PoolShares', 'TestBadge.sol/TestBadge',
 ].map(artifact));
 
 const people = Array.from({ length: 5 }, () => privateKeyToAccount(generatePrivateKey()));
 const [organiser, ...backers] = people;
-// The organiser deploys the factory, makes a token with it, and then deploys the fund.
-const fund = getContractAddress({ from: organiser.address, nonce: 2n });
+// The organiser deploys the factory, makes a token with it, deploys the test badge, takes one, and then deploys the fund.
+const fund = getContractAddress({ from: organiser.address, nonce: 4n });
 const walletFor = (account, url) => createWalletClient({ account, chain: bscTestnet, transport: http(url, PATIENCE) });
 
 console.log('Encrypting four pledges with the live relayer');
@@ -87,7 +87,9 @@ try {
   const factory = await deploy('deploy factory', Factory, []);
   const { logs } = await write('make a token', organiser, factory, Factory.abi, 'createToken', ['Harbour', 'HRB', parseEther('1000000')]);
   const coin = parseEventLogs({ abi: Factory.abi, eventName: 'TokenMade', logs })[0].args.token;
-  const at = await deploy('deploy fund', Fund, [CUSDC, PANCAKE_FACTORY, factory]);
+  const badge = await deploy('deploy test badge', Badge, []);
+  await write('take a badge', organiser, badge, Badge.abi, 'claim', []);
+  const at = await deploy('deploy fund', Fund, [CUSDC, PANCAKE_FACTORY, factory, badge]);
   if (at.toLowerCase() !== fund.toLowerCase()) throw new Error('Unexpected fund address');
 
   const erc20 = parseAbi(['function mint(address,uint256)', 'function approve(address,uint256) returns (bool)', 'function balanceOf(address) view returns (uint256)']);
@@ -96,7 +98,7 @@ try {
   const closesAt = (await client.getBlock()).timestamp + 3600n;
   await write('create round', organiser, fund, Fund.abi, 'createRound', [{
     title: 'Harbour pool', about: '', closesAt, goals: [usd(300), usd(600)], minPledge: usd(1), minBackers: 3,
-    recipient: zeroAddress, poolToken: coin, poolTokenAmount: supply, roomBox: '0x',
+    recipient: zeroAddress, poolToken: coin, poolTokenAmount: supply, roomBox: '0x', onePerPerson: true,
   }, `0x${'0'.repeat(64)}`, '0x']);
 
   const wrapper = parseAbi(['function wrap(address,uint256)', 'function setOperator(address,uint48)']);
@@ -106,6 +108,7 @@ try {
     await write('', account, USDC, erc20, 'approve', [CUSDC, usd(1000)]);
     await write('wrap', account, CUSDC, wrapper, 'wrap', [account.address, usd(1000)]);
     await write('approve operator', account, CUSDC, wrapper, 'setOperator', [fund, 2 ** 40]);
+    await write('', account, badge, Badge.abi, 'claim', []);
     const { encryptedValues, inputProof } = pledges[i];
     await write('pledge', account, fund, Fund.abi, 'pledge', [1n, encryptedValues[0], encryptedValues[1], inputProof]);
   }
@@ -114,7 +117,7 @@ try {
   await write('settle', organiser, fund, Fund.abi, 'settle', [1n]);
   // From here the signature check always says yes. The expected results are from the plan above.
   await test.setCode({ address: zama.kmsContractAddress, bytecode: '0x600160005260206000f3' });
-  await write('publish', organiser, fund, Fund.abi, 'publish', [1n, 1, '0x00']);
+  await write('publish', organiser, fund, Fund.abi, 'publish', [1n, 1, 3, '0x00']);
   await write('open pool', organiser, fund, Fund.abi, 'openPool', [1n, usd(450), '0x00']);
   // Hardhat's copy sometimes freezes while recording a delivery to several wallets, so
   // this checks the whole batch as a call and then records it one wallet at a time.

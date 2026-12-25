@@ -12,7 +12,7 @@ const site = process.env.NEXT_PUBLIC_SITE_URL || (process.env.VERCEL_PROJECT_PRO
 export const metadata: Metadata = {
   metadataBase: new URL(site),
   title: 'Neverfirst',
-  description: 'Pledge money that moves only when enough people join. Amounts and conditions stay encrypted.',
+  description: 'Pledge money that is paid only if enough others pledge too. Amounts and conditions stay secret.',
 };
 export const viewport: Viewport = { themeColor: [
   { media: '(prefers-color-scheme: light)', color: '#ffcf33' },

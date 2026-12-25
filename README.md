@@ -1,6 +1,6 @@
 # Neverfirst
 
-Money that only moves together. Lock an amount with a secret condition ("take it only if we reach $5,000"). When a round closes, the contract finds the largest group whose conditions all hold, moves that group's money in one transaction, and refunds everyone else in private.
+Neverfirst lets a group pay for something together without anyone having to go first. Each person pledges an amount with a secret condition ("take it only if we reach $5,000"). When the round closes, the contract finds the largest group whose conditions are all met, pays out that group's money in one transaction, and refunds everyone else in private.
 
 **Try it: https://neverfirst.vercel.app** (the Practice page needs no wallet)
 
@@ -17,20 +17,34 @@ With public numbers, the same round stops working:
 
 - People wait to see what others put in, so a slow start ends it.
 - Anyone can work out how much is missing, then pledge just enough to tip the round or hold back and let others pay.
-- A round that fails shows everyone how little support it had, and from whom.
+- A round that fails shows everyone how little money it raised, and from whom.
 
-Here nobody can see those numbers, including the organiser, so the best thing to do is say what you would really give.
+Here nobody can see those numbers, including the organiser, so waiting tells people nothing, and they can simply pledge what they would really give.
 
 ## How it works
 
-1. The organiser sets up to 8 goals, a closing time and the smallest number of backers (3 or more).
+1. The organiser sets up to 8 goals, a closing time and the smallest number of backers (3 or more). They can also ask for [one pledge per person](#one-person-one-pledge).
 2. A backer's browser encrypts the amount and the condition. The contract takes the encrypted amount from the backer's confidential USDC balance and keeps it. Every pledge runs the same operations, whatever is inside.
-3. For each goal, the contract keeps an encrypted total of the money that accepts it.
-4. After closing, `settle` picks the largest goal that is reached by the people who accept it. Only which goal was reached gets decrypted. If none was, nothing shows how close it came.
-5. `publish` records that goal with a proof from the Zama Protocol. The money goes to the recipient, or `openPool` unwraps it and creates the pool.
+3. For each goal, the contract keeps an encrypted total of the money that accepts it. After every pledge it opens one number to everyone: how many pledges are real, meaning that they hold at least the smallest pledge. Anyone can read it without a wallet, so nobody can make a round look popular with empty pledges.
+4. After closing, `settle` picks the largest goal that is reached by the people who accept it. Only the position of that goal is decrypted. If no goal was reached, nothing shows how much money came in.
+5. `publish` records that goal and the number of real pledges, with one proof from the Zama Protocol for both. The money goes to the recipient, or `openPool` unwraps it and creates the pool.
 6. `deliver` sends every backer the same kind of encrypted transfer: a refund for some, zero for others. Members also get their pool shares and the organiser's private link. It works for any backers in any order, so nobody has to wait for the others.
 
 Anyone can call every step after closing. If the pool can't be opened, the round becomes a full refund. If no result is published within 7 days, anyone can trigger a full refund. No account has special rights over the contract, and it can't be upgraded.
+
+## One person, one pledge
+
+An organiser with money and several wallets could back their own round to push it over a goal. To rule that out, a round can ask for badges:
+
+- Every backer needs a badge that each person can get only once, and each badge works once per round. The contract marks the number of the badge, not the wallet, so moving the badge to another wallet doesn't help.
+- The organiser needs a badge too, and it counts as used from the start.
+- These rounds stay open for 72 hours at most. [Binance's rules](https://www.binance.com/en/support/faq/adbd05fe149344d59a348f82d5bf359d) let someone cancel a badge and get a new one after 72 hours, and by then the round has closed.
+
+On mainnet the badge would be Binance's [BAB token](https://developers.binance.com/docs/babt/introduction). Binance gives one to each person it has identified, and it can't be transferred. We read the contract on BNB Smart Chain mainnet ([`0x2B09…D7c8`](https://bscscan.com/address/0x2B09d47D550061f995A3b5C6F0Fd58005215D7c8)) on 25 December 2026, and the function that `NeverfirstFund` uses answers as expected, both for wallets with a badge and for one without.
+
+On testnet only Binance can hand out its badge, so `TestBadge` takes its place. Any wallet can get one, which means it shows how the option works and proves nothing about people.
+
+The option can't stop an organiser from asking friends to join.
 
 ## What it uses
 
@@ -41,26 +55,29 @@ Anyone can call every step after closing. If the pool can't be opened, the round
 | PancakeSwap V2 | The pool that the group's money opens |
 | `PoolShares` (ERC-7984) | Private pool shares, one token per round |
 | `RoundFactory` | Creates the pool shares, and tokens with a fixed supply for new projects |
+| Binance's BAB token (`TestBadge` on testnet) | Limits a round to one pledge per person, if the organiser wants that |
 
 ## What is private
 
 | Fact | Who can see it |
 |---|---|
-| That a wallet pledged | Everyone |
+| That a wallet pledged, and whether the pledge was empty | Everyone |
 | Its amount and its condition | Only that wallet |
-| How close an open or failed round is | Nobody |
+| How much money an open or failed round has | Nobody |
 | Which goal was reached | Everyone |
+| How many pledges are real, while the round is open and afterwards | Everyone |
 | The exact total, when a wallet is paid | The recipient |
 | The exact total, when a pool round reaches a goal | Everyone |
 | Whether a wallet was in or refunded | Only that wallet |
+| How much someone turns into private dollars, turns back, or cashes out of a pool | Everyone |
 
 Limits:
 
-- Turning USDC into confidential USDC shows the amount. Turn more than you pledge, or do it earlier.
-- If one person owns every other wallet in the group that opened, they can subtract their own money from the total and see yours.
-- An organiser can back their own round from other wallets. If the round pays them, that money comes straight back, so it costs them almost nothing. A goal that was reached doesn't prove that other people gave that much.
-- A pledge can be empty, and nobody can tell. The number of pledges says little about how popular a round is. Empty pledges never count towards a goal or the smallest number of backers.
-- Cashing out of a pool shows the amount cashed out.
+- Turning USDC into confidential USDC shows the amount. The site offers only four fixed amounts, so everyone's look alike, and it warns people before they pledge their whole private balance. The contract can't enforce either.
+- If one person owns every other wallet in the group that opened, they can subtract their own money from the total and see yours. More backers make this harder. The site suggests at least 5, and the contract requires 3.
+- In a round without badges, an organiser can back their own round from other wallets. If the round pays them, that money comes straight back, so it costs them almost nothing. A goal that was reached there doesn't prove that other people gave that much.
+- If the highest goal was reached and every pledge was real, everyone can tell that all the money was used. Amounts and conditions stay secret.
+- Cashing out of a pool, or turning private dollars back, shows the amount. The site suggests the same few amounts to everyone, so that each one says less about its owner.
 - Cashing out of a pool, or turning private dollars back, takes two transactions. In the three withdrawals of private dollars we checked on testnet, an outside account sent the second one 10 to 13 seconds later. Nobody promises that, so the site waits 30 seconds for it and then asks the wallet. If the second transaction still doesn't happen, the site offers to finish it, but only in the browser that started it. The contracts keep the money for its owner until then.
 - Zama's confidential USDC can be paused or replaced by Zama. It can also block a wallet, or let someone read every amount.
 - Privacy depends on the Zama Protocol's key holders and coprocessors. If they never decrypt an amount that is on its way out, that amount stays where it is.
@@ -81,7 +98,7 @@ A fair opening doesn't make a token safe. If its maker can create more of it, th
 
 ## What mainnet needs
 
-Zama plans to reach BNB Smart Chain mainnet [in 2027](https://www.zama.org/post/zama-developer-program-mainnet-season-6-build-confidential-finance-on-bnb-chain). The contracts already find Zama's addresses by chain number, and take the PancakeSwap and confidential USDC addresses when they are deployed. Before real money goes in, Neverfirst needs:
+Zama plans to reach BNB Smart Chain mainnet [in 2027](https://www.zama.org/post/zama-developer-program-mainnet-season-6-build-confidential-finance-on-bnb-chain). The contracts already find Zama's addresses by chain number, and take the addresses of PancakeSwap, confidential USDC and the badge when they are deployed. Before real money goes in, Neverfirst needs:
 
 - **An outside security review** of the contracts.
 - **A stricter rule for tokens.** Pool rounds only for tokens made by `RoundFactory`, with the organiser's own share locked for a time. Today the site only warns.
@@ -91,7 +108,7 @@ Zama plans to reach BNB Smart Chain mainnet [in 2027](https://www.zama.org/post/
 
 ## Folders
 
-- `contracts/`: `NeverfirstFund.sol`, `PoolShares.sol`, `RoundFactory.sol`, tests and deployment (Hardhat 3)
+- `contracts/`: `NeverfirstFund.sol`, `PoolShares.sol`, `RoundFactory.sol`, `TestBadge.sol`, tests and deployment (Hardhat 3)
 - `web/`: the site (Next.js, 8 languages) and the logo files in `public/brand/`
 
 ## Run it locally
@@ -107,7 +124,7 @@ cd ../web && npm install && npm run dev
 
 Open http://localhost:3210. The wallet button lists test wallets. Local mode uses Zama's plaintext test stand-in, so it proves the logic and not the encryption.
 
-The 45 tests include random encrypted rounds and 3,000 random plain rounds, each compared with a search through every possible group. To check the tests themselves, we broke the contracts in 96 ways, one at a time. The tests noticed every one. `npm install` in `contracts/` warns about a package inside Hardhat. It's only used for development, and nothing from it is deployed.
+The 58 tests include random encrypted rounds and 3,000 random plain rounds, each compared with a search through every possible group. To check the tests themselves, we broke the contracts in more than 130 ways, one at a time. The tests noticed every one. `npm install` in `contracts/` warns about a package inside Hardhat. It's only used for development, and nothing from it is deployed.
 
 ## Deploy to BNB Smart Chain testnet
 
@@ -118,7 +135,7 @@ cd web && npm run preflight           # a whole round on a private copy of the l
 cd ../contracts
 npx hardhat keystore set DEPLOYER_PRIVATE_KEY
 npm run deploy:bnb
-npm run round:bnb                     # optional: two real rounds with temporary wallets
+npm run round:bnb                     # optional: three real rounds with temporary wallets
 ```
 
 `preflight` uses Zama's live contracts, its live encryption service, its confidential USDC and PancakeSwap's factory. The one thing it replaces is the check of the decryption signature, because the live key holders can't sign for a private copy.
@@ -148,21 +165,28 @@ The build downloads two fonts from Google. If it stops with "Failed to fetch …
 
 | Contract | Address on BNB Smart Chain testnet |
 | --- | --- |
-| `NeverfirstFund` | [`0xdc2c6f0b57f99c4953b5a83cb042a1653900530d`](https://testnet.bscscan.com/address/0xdc2c6f0b57f99c4953b5a83cb042a1653900530d) |
-| `RoundFactory` | [`0x3A7ca24e9Aa093be6138411Bc020D6aDF0B520Dd`](https://testnet.bscscan.com/address/0x3A7ca24e9Aa093be6138411Bc020D6aDF0B520Dd) |
+| `NeverfirstFund` | [`0x7cb54c9659f0242625f221d79521ec8eb4ee5304`](https://testnet.bscscan.com/address/0x7cb54c9659f0242625f221d79521ec8eb4ee5304) |
+| `RoundFactory` | [`0xf7e6f26ec34932931cb8694a1f94918aef4e9478`](https://testnet.bscscan.com/address/0xf7e6f26ec34932931cb8694a1f94918aef4e9478) |
+| `TestBadge` | [`0x877c1f8b7d15df5b22f90f0667102810e37be5df`](https://testnet.bscscan.com/address/0x877c1f8b7d15df5b22f90f0667102810e37be5df) |
 
-The code at both addresses was compared with the tested build, and it is the same. On 24 December 2026 `npm run round:bnb` (in `contracts/`) played two rounds with real decryption, using temporary test wallets as backers. All 38 checks passed.
+The code at all three addresses was compared with the tested build, and it is the same. `npm run round:bnb` (in `contracts/`) then played three rounds with real decryption, using temporary test wallets as backers. All 45 checks passed on 25 December 2026.
 
-| | Pays a wallet | Opens a PancakeSwap pool |
-| --- | --- | --- |
-| Pledges, each with its condition | $200 at $600, $250 at $600, $160 at $300, $100 at $900 | $200, $150 and $100 at $300, $500 at $2,000 |
-| Goal reached | $600 | $300 |
-| Money moved | $610 | $450 and 100,000 test tokens |
-| Refunded | $100 | $500 |
-| Result on chain | [transaction](https://testnet.bscscan.com/tx/0x5a9ae8ee1baac5dbaf1d234e7a9b4f2737436eec804c8915c31b45919c95befb) | [transaction](https://testnet.bscscan.com/tx/0x8c78a6409183e06e75f819a7f34084c19203cd7fa4e4647b00565c2522a54178) |
+| | Pays a wallet | Opens a PancakeSwap pool | Nobody joins |
+| --- | --- | --- | --- |
+| Pledges, each with its condition | $200 at $600, $250 at $600, $160 at $300, $1 at $600 | $200, $150 and $100 at $300, $500 at $2,000 | None |
+| Smallest pledge allowed | $5 | $5 | $5 |
+| One pledge per person | Yes, with test badges | No | No |
+| Real pledges, read without a wallet while the round was open | 3 of 4 | 4 of 4 | None to read |
+| Real pledges, recorded after counting | 3 of 4 | 4 of 4 | 0 of 0 |
+| Goal reached | $600 | $300 | None |
+| Money moved | $610 | $450 and 100,000 test tokens | None |
+| Refunded | $1 | $500 | Nothing to refund |
+| Result on chain | [transaction](https://testnet.bscscan.com/tx/0x4ca5c0d135d2ffc84ba18187200cd297485fb0accead26a91951bafd4418fcec) | [transaction](https://testnet.bscscan.com/tx/0x035b7200f3c2bdce1db3ba7a725cdd74f7b86aa449b07ef9850f4e2f434d3d93) | [transaction](https://testnet.bscscan.com/tx/0x7c7cc508593493dd304b3dce946946dde0f925717f8a096ab68d845adf69bbd5) |
 
-One backer then cashed out their $200 of pool shares. Decrypting took 3 to 7 seconds in 17 of 18 cases, and 22 seconds once. Both rounds together cost about 0.0034 test BNB.
+A wallet without a badge was refused in the first round. After the pool opened, one backer cashed out their $200 of pool shares. Each of the 21 decryptions took between 4 and 28 seconds. Playing the three rounds cost about 0.003 test BNB, and deploying the contracts about 0.004.
 
-The same day, a person used the website with OKX Wallet to start a round, pledge to it, count it and get the pledge back. That round had one backer and needed three, so it didn't open.
+### Earlier versions
 
-An earlier version at [`0x19eec5c3f3a6431ff9ac3487e1393ac869568692`](https://testnet.bscscan.com/address/0x19eec5c3f3a6431ff9ac3487e1393ac869568692) doesn't have the fixes listed under Security. Please don't use it.
+- [`0xfa65280f4d708dd6fb5fc416fdebda30d335410e`](https://testnet.bscscan.com/address/0xfa65280f4d708dd6fb5fc416fdebda30d335410e) works, but shows how many pledges were real only after the count, and has no option for one pledge per person. Its rounds closed on 24 December, while Zama had [a delay in decryption on BNB testnet](https://status.zama.org/incident/1165879). No result could be read for a few hours. The money stayed in the contract, and the rounds finished once decryption worked again.
+- [`0xdc2c6f0b57f99c4953b5a83cb042a1653900530d`](https://testnet.bscscan.com/address/0xdc2c6f0b57f99c4953b5a83cb042a1653900530d) works, but doesn't show how many pledges were real. On 24 December a person used it through the website with OKX Wallet to start a round, pledge to it, count it and get the pledge back. That round had one backer and needed three, so it didn't open.
+- [`0x19eec5c3f3a6431ff9ac3487e1393ac869568692`](https://testnet.bscscan.com/address/0x19eec5c3f3a6431ff9ac3487e1393ac869568692) doesn't have the fixes listed under Security. Please don't use it.

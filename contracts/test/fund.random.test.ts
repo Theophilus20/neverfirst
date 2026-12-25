@@ -23,8 +23,10 @@ describe('Fund: random rounds', () => {
       const { id, closesAt } = await create(s, { goals, minBackers });
       for (const [i, p] of plan.entries()) await pledge(s, id, wallets[i], p.amount, p.step);
       const step = await finish(s, id, closesAt, 8);
+      const real = plan.filter((p) => p.amount >= usd(1) && p.step < goals.length).length;
       const label = `round ${round}: ${JSON.stringify(plan, (_, v) => (typeof v === 'bigint' ? Number(v) / 1e6 : v))}`;
       assert.equal(step - 1, expected.goal, label);
+      assert.equal((await s.fund.read.getRound([id])).realPledges, real, label);
       assert.equal((await balance(s, recipient)) - paid, expected.total, label);
       for (const [i, p] of plan.entries()) {
         assert.equal(before[i] - (await balance(s, wallets[i])), expected.members[i] ? p.amount : 0n, `${label} backer ${i}`);

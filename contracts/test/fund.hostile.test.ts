@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import { encodeFunctionData, keccak256, parseAbi, parseUnits } from 'viem';
-import { assert, backers, balance, because, client, create, createPair, deliver, finish, networkHelpers, organiser, outsider, pairAbi, pairOf, pledge, publicProof64, fhevm, setup, START, State, usd, viem, type Setup } from './fund.setup.js';
+import { assert, backers, balance, because, client, create, createPair, deliver, finish, networkHelpers, organiser, outsider, pairAbi, pairOf, pledge, publicProof64, publicResult, fhevm, setup, START, State, usd, viem, type Setup } from './fund.setup.js';
 
 /** What a hostile project token does when it moves. See `contracts/local/HostileToken.sol`. */
 const Trick = { TakeShares: 1, SkimDollars: 2, Bomb: 3, BurnGas: 4, TakeFee: 6 };
@@ -158,9 +158,8 @@ describe('Fund: hostile project tokens', () => {
     const { s, id, closesAt } = await hostileRound();
     await networkHelpers.time.increaseTo(closesAt + 1n);
     await s.fund.write.settle([id]);
-    const { encStep } = await s.fund.read.getRound([id]);
-    const goal = await fhevm.helpers.decryptPublicUint8WithSignatures({ euint8: encStep } as never);
-    await s.fund.write.publish([id, 1, goal.checkSignaturesArgs.decryptionProof]);
+    const result = await publicResult(s, id);
+    await s.fund.write.publish([id, 1, result.real, result.proof]);
     const { value, proof } = await publicProof64((await s.fund.read.getRound([id])).unwrapId);
     const open = () => s.fund.write.openPool([id, value, proof], { gas: 14_000_000n });
     await s.token.write.setPaused([true]);

@@ -1,8 +1,10 @@
 /**
- * Plays one round of each kind with real transactions and real decryption, then
- * checks every result. `contracts/scripts/live-round.ts` runs it with the
- * deployer's wallet as organiser. It uses temporary test wallets as backers and
- * sends their leftover test BNB back at the end.
+ * Plays one round of each kind with real transactions and real decryption, and
+ * one that nobody joins, then checks every result. The first one takes one
+ * pledge per person, so everyone in it needs a badge.
+ * `contracts/scripts/live-round.ts` runs it with the deployer's wallet as
+ * organiser. It uses temporary test wallets as backers and sends their leftover
+ * test BNB back at the end.
  *
  * Progress is kept in `contracts/.live-round.json`, so running it again after a
  * problem carries on from there.
@@ -12,7 +14,7 @@ import { cleartext, memoryStorage, ZamaSDK } from '@zama-fhe/sdk';
 import { bscTestnet as zamaBscTestnet, hardhat as zamaHardhat } from '@zama-fhe/sdk/chains';
 import { node } from '@zama-fhe/sdk/node';
 import { createConfig } from '@zama-fhe/sdk/viem';
-import { createPublicClient, createWalletClient, formatEther, formatUnits, http, maxUint256, nonceManager, parseAbi, parseEther, parseEventLogs, zeroAddress } from 'viem';
+import { BaseError, ContractFunctionRevertedError, createPublicClient, createWalletClient, formatEther, formatUnits, http, maxUint256, nonceManager, parseAbi, parseEther, parseEventLogs, zeroAddress } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { bscTestnet, hardhat } from 'viem/chains';
 import { openRoom, sealRoom } from '../lib/room.ts';
@@ -24,6 +26,7 @@ const artifact = (path) => JSON.parse(readFileSync(new URL(`artifacts/contracts/
 const Fund = artifact('NeverfirstFund.sol/NeverfirstFund');
 const Shares = artifact('PoolShares.sol/PoolShares');
 const Factory = artifact('RoundFactory.sol/RoundFactory');
+const Badge = artifact('TestBadge.sol/TestBadge');
 const erc20 = parseAbi([
   'function mint(address,uint256)', 'function approve(address,uint256) returns (bool)',
   'function allowance(address,address) view returns (uint256)', 'function balanceOf(address) view returns (uint256)',
@@ -34,20 +37,25 @@ const wrapper = parseAbi([
 ]);
 const ZERO = `0x${'0'.repeat(64)}`;
 const NOW_OPEN = 4;
+const REFUNDED = 5;
 const usd = (n) => BigInt(n) * 1_000_000n;
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
-// What each backer does, as [amount, position of their goal], and what should happen.
+// What each backer does, as [amount, position of their goal], and what should happen. A pledge under $5 isn't a real one.
 const ROUNDS = {
   pay: {
-    title: 'Test round: lights for the basketball court', goals: [300, 600, 900], link: 'https://example.com/lights',
+    onePerPerson: true, title: 'Test round: lights for the basketball court', goals: [300, 600, 900], link: 'https://example.com/lights',
     about: 'A test with made-up backers. If it opens, the money goes to a test wallet.',
-    pledges: [[200, 1], [250, 1], [160, 0], [100, 2]], isIn: [true, true, true, false], goal: 600, total: 610,
+    pledges: [[200, 1], [250, 1], [160, 0], [1, 1]], isIn: [true, true, true, false], goal: 600, total: 610, real: 3,
   },
   pool: {
     title: 'Test round: open the Harbour pool', goals: [300, 600, 2000], link: 'https://example.com/harbour',
     about: 'A test with made-up backers and a made-up token. If it opens, the money and 100,000 HRB become a PancakeSwap pool.',
-    pledges: [[200, 0], [150, 0], [100, 0], [500, 2]], isIn: [true, true, true, false], goal: 300, total: 450,
+    pledges: [[200, 0], [150, 0], [100, 0], [500, 2]], isIn: [true, true, true, false], goal: 300, total: 450, real: 4,
+  },
+  empty: {
+    title: 'Test round: nobody came', goals: [300], link: 'https://example.com/empty',
+    about: 'A test of a round that nobody joins.', pledges: [], isIn: [], goal: 0, total: 0, real: 0,
   },
 };
 
@@ -55,7 +63,7 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
   const chain = local ? hardhat : bscTestnet;
   const client = createPublicClient({ chain, transport: http(rpc, { retryCount: 5 }), pollingInterval: 700 });
   const saved = existsSync(SAVED) ? JSON.parse(readFileSync(SAVED, 'utf8')) : {};
-  if (saved.fund !== fund) Object.assign(saved, { fund, keys: undefined, coin: undefined, cashedOut: undefined, rounds: {} });
+  if (saved.fund !== fund) Object.assign(saved, { fund, keys: undefined, coin: undefined, cashedOut: undefined, startBalance: undefined, rounds: {} });
   const save = () => writeFileSync(SAVED, JSON.stringify(saved, null, 2));
   saved.keys ??= Array.from({ length: 5 }, generatePrivateKey);
   save();
@@ -68,9 +76,11 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
   const wallets = saved.keys.map((key) => createWalletClient({ account: privateKeyToAccount(key, { nonceManager }), chain, transport: http(rpc, { retryCount: 5 }) }));
   const backers = wallets.slice(0, 4);
   const recipient = wallets[4];
+  // Has no account, like a visitor who never connected a wallet.
+  const visitor = createWalletClient({ chain, transport: http(rpc, { retryCount: 5 }) });
   const sdks = new Map();
   const sdkFor = (wallet) => {
-    const at = wallet.account.address;
+    const at = wallet.account?.address;
     if (!sdks.has(at)) {
       const shared = { publicClient: client, walletClient: wallet, storage: memoryStorage, telemetry: false };
       sdks.set(at, new ZamaSDK(createConfig(local
@@ -124,16 +134,20 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
     report.decryptSeconds.push({ what, seconds: (Date.now() - start) / 1000 });
     return result;
   };
-  const publicValue = (wallet, handle, what) => decrypt(what, async () => {
-    const { clearValues, decryptionProof } = await sdkFor(wallet).decryption.decryptPublicValues([handle]);
-    return [BigInt(clearValues[handle]), decryptionProof];
+  /** One proof covers all the numbers, in this order. */
+  const publicValues = (wallet, handles, what) => decrypt(what, async () => {
+    const { clearValues, decryptionProof } = await sdkFor(wallet).decryption.decryptPublicValues(handles);
+    return [...handles.map((h) => BigInt(clearValues[h])), decryptionProof];
   });
   const privateValues = (wallet, pairs) => decrypt('private result', () =>
     sdkFor(wallet).decryption.decryptValues(pairs.map(([encryptedValue, contractAddress]) => ({ encryptedValue, contractAddress }))));
 
-  const [token, plain, factory] = [await read(fund, Fund.abi, 'token'), await read(fund, Fund.abi, 'plainToken'), await read(fund, Fund.abi, 'factory')];
-  const startBalance = await client.getBalance({ address: organiser.account.address });
-  console.log(`Organiser ${organiser.account.address} holds ${formatEther(startBalance)} test BNB`);
+  const [token, plain, factory, badge] = await Promise.all(['token', 'plainToken', 'factory', 'badge'].map((name) => read(fund, Fund.abi, name)));
+  const balanceNow = await client.getBalance({ address: organiser.account.address });
+  console.log(`Organiser ${organiser.account.address} holds ${formatEther(balanceNow)} test BNB`);
+  // From the first try, so that the cost is right after a stop as well.
+  const startBalance = BigInt(saved.startBalance ??= String(balanceNow));
+  save();
 
   console.log('1. Giving four temporary wallets test BNB');
   // Enough for every step. What is left comes back.
@@ -164,13 +178,18 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
     if (!(await read(token, wrapper, 'isOperator', [me, fund]))) await send(wallet, token, wrapper, 'setOperator', [fund, Number((await client.getBlock()).timestamp) + 7 * 86_400]);
   }));
 
+  // Everyone in a round with one pledge per person needs a badge, the organiser too.
+  await Promise.all([organiser, ...backers].map(async (wallet) => {
+    if (await read(badge, Badge.abi, 'balanceOf', [wallet.account.address]) === 0n) await send(wallet, badge, Badge.abi, 'claim', []);
+  }));
+
   const chainTime = async () => Number((await tries('read time', () => client.getBlock())).timestamp);
   const roundOf = (id) => read(fund, Fund.abi, 'getRound', [BigInt(id)]);
   const kinds = Object.keys(ROUNDS);
   for (const kind of kinds) {
     if (!saved.rounds[kind]) continue;
     const r = await roundOf(saved.rounds[kind]);
-    if (r.state === 1 && Number(r.backers) < 4 && Number(r.closesAt) <= (await chainTime()) + 60) {
+    if (r.state === 1 && Number(r.backers) < ROUNDS[kind].pledges.length && Number(r.closesAt) <= (await chainTime()) + 60) {
       console.log(`   Round ${saved.rounds[kind]} closed too early last time, so a new one starts`);
       delete saved.rounds[kind];
     }
@@ -179,7 +198,7 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
   console.log('3. Encrypting the pledges');
   const encrypted = {};
   for (const kind of kinds) {
-    encrypted[kind] = await Promise.all(backers.map(async (wallet, i) => {
+    encrypted[kind] = await Promise.all(backers.slice(0, ROUNDS[kind].pledges.length).map(async (wallet, i) => {
       if (saved.rounds[kind] && (await read(fund, Fund.abi, 'getPledge', [BigInt(saved.rounds[kind]), wallet.account.address])).amount !== ZERO) return undefined;
       const [amount, step] = ROUNDS[kind].pledges[i];
       return tries('encrypt', () => sdkFor(wallet).encrypt({
@@ -188,7 +207,7 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
     }));
   }
 
-  console.log('4. Starting both rounds');
+  console.log('4. Starting the rounds');
   if (!saved.coin) {
     const { logs } = await send(organiser, factory, Factory.abi, 'createToken', ['Harbour', 'HRB', parseEther('1000000')]);
     saved.coin = parseEventLogs({ abi: Factory.abi, eventName: 'TokenMade', logs })[0].args.token;
@@ -209,19 +228,37 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
     const receipt = await send(organiser, fund, Fund.abi, 'createRound', [{
       title: plan.title, about: plan.about, closesAt: BigInt((await chainTime()) + minutes * 60), goals: plan.goals.map(usd), minPledge: usd(5), minBackers: 3,
       recipient: isPool ? zeroAddress : recipient.account.address, poolToken: isPool ? saved.coin : zeroAddress, poolTokenAmount: isPool ? supply : 0n, roomBox: room.roomBox,
+      onePerPerson: !!plan.onePerPerson,
     }, key.encryptedValues[0], key.inputProof]);
     saved.rounds[kind] = Number(parseEventLogs({ abi: Fund.abi, eventName: 'RoundCreated', logs: receipt.logs })[0].args.roundId);
     save();
     console.log(`   Round ${saved.rounds[kind]}: ${plan.title}`);
   }
 
-  console.log('5. Four wallets pledge to both');
+  console.log('5. Four wallets pledge to the first two');
   await Promise.all(backers.map(async (wallet, i) => {
     for (const kind of kinds) {
       const e = encrypted[kind][i];
       if (e) await send(wallet, fund, Fund.abi, 'pledge', [BigInt(saved.rounds[kind]), e.encryptedValues[0], e.encryptedValues[1], e.inputProof]);
     }
   }));
+
+  console.log('   Reading how many are real, without a wallet');
+  await Promise.all(['pay', 'pool'].map(async (kind) => {
+    const { encRealPledges } = await roundOf(saved.rounds[kind]);
+    const [real] = await publicValues(visitor, [encRealPledges], 'real pledges so far');
+    check(`${kind}: a visitor can read that ${ROUNDS[kind].real} pledges are real`, Number(real) === ROUNDS[kind].real, real);
+  }));
+  if ((await roundOf(saved.rounds.pay)).state === 1) {
+    const refusal = await client.simulateContract({ address: fund, abi: Fund.abi, functionName: 'pledge', args: [BigInt(saved.rounds.pay), ZERO, ZERO, '0x'], account: '0x000000000000000000000000000000000000dEaD' }).then(() => 'accepted', (error) => {
+      const reverted = error instanceof BaseError && error.walk((e) => e instanceof ContractFunctionRevertedError);
+      return (reverted && reverted.data?.errorName) || String(error.shortMessage ?? error.message);
+    });
+    // After the closing time the contract gives that reason first.
+    check('pay: a wallet without a badge is refused', ['NoBadge', 'RoundClosed'].includes(refusal), refusal);
+  }
+  const marks = await Promise.all([organiser, ...backers].map(async (w) => read(fund, Fund.abi, 'isBadgeUsed', [BigInt(saved.rounds.pay), await read(badge, Badge.abi, 'tokenIdOf', [w.account.address])])));
+  check('pay: all five badges are used up in this round', marks.every(Boolean), marks);
 
   const closesAt = Math.max(...await Promise.all(kinds.map(async (k) => Number((await roundOf(saved.rounds[k])).closesAt))));
   if (local) {
@@ -232,7 +269,7 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
   if (left > 0) console.log(`6. Waiting ${left} seconds for the rounds to close`);
   while ((await chainTime()) <= closesAt) await pause(2000);
 
-  console.log('7. Counting both, with decryption by the key network');
+  console.log('7. Counting them, with decryption by the key network');
   const finish = async (wallet, kind) => {
     const id = BigInt(saved.rounds[kind]);
     /** Reads until the last step shows, because a public server can be a block behind. */
@@ -248,12 +285,12 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
     let r = await roundOf(id);
     if (r.state === 1) { await send(wallet, fund, Fund.abi, 'settle', [id]); r = await after('settle', (x) => x.state !== 1); }
     if (r.state === 2) {
-      const [step, proof] = await publicValue(wallet, r.encStep, 'goal');
-      await send(wallet, fund, Fund.abi, 'publish', [id, Number(step), proof]);
+      const [step, realPledges, proof] = await publicValues(wallet, [r.encStep, r.encRealPledges], 'goal and real pledges');
+      await send(wallet, fund, Fund.abi, 'publish', [id, Number(step), Number(realPledges), proof]);
       r = await after('publish', (x) => x.state !== 2);
     }
     if (r.state === 3) {
-      const [total, proof] = await publicValue(wallet, r.unwrapId, 'pool total');
+      const [total, proof] = await publicValues(wallet, [r.unwrapId], 'pool total');
       await send(wallet, fund, Fund.abi, 'openPool', [id, total, proof], 14_000_000n);
       r = await after('openPool', (x) => x.state !== 3);
     }
@@ -269,11 +306,14 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
     return r;
   };
   const [pay, pool] = await Promise.all([finish(backers[3], 'pay'), finish(organiser, 'pool')]);
+  const empty = await finish(organiser, 'empty');
 
   console.log('8. Checking every result');
+  check('empty: nobody came, so it ends as a refund', empty.state === REFUNDED && empty.counted && Number(empty.realPledges) === 0, `${empty.state}, ${empty.realPledges}`);
   for (const [kind, r] of [['pay', pay], ['pool', pool]]) {
     const plan = ROUNDS[kind];
     check(`${kind}: opened`, r.state === NOW_OPEN, r.state);
+    check(`${kind}: ${plan.real} of 4 pledges were real`, r.counted && Number(r.realPledges) === plan.real && Number(r.backers) === 4, `${r.realPledges} of ${r.backers}`);
     check(`${kind}: reached $${plan.goal}`, r.step > 0 && r.goals[r.step - 1] === usd(plan.goal), r.step);
     for (const [i, wallet] of backers.entries()) {
       const p = await read(fund, Fund.abi, 'getPledge', [BigInt(saved.rounds[kind]), wallet.account.address]);
@@ -311,7 +351,7 @@ export async function playRounds({ organiser, rpc, fund, local, minutes = 3 }) {
       const e = await tries('encrypt', () => sdkFor(wallet).encrypt({ values: [{ value: shares, type: 'euint64' }], contractAddress: at, userAddress: me }));
       const receipt = await send(wallet, at, Shares.abi, 'requestCashOut', [e.encryptedValues[0], e.inputProof]);
       const [event] = parseEventLogs({ abi: Shares.abi, eventName: 'CashOutRequested', logs: receipt.logs });
-      const [value, proof] = await publicValue(wallet, event.args.requestId, 'cash out');
+      const [value, proof] = await publicValues(wallet, [event.args.requestId], 'cash out');
       const done = await send(wallet, at, Shares.abi, 'finishCashOut', [event.args.requestId, value, proof]);
       saved.cashedOut = true;
       save();

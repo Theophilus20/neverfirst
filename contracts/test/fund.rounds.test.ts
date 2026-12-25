@@ -1,5 +1,5 @@
 import { describe, it } from 'node:test';
-import { assert, backers, balance, because, client, create, deliver, encryptPledge, FALSE_PROOF, finish, GOALS, networkHelpers, NO, NOT_PUBLIC, NOT_YOURS, organiser, outsider, permissionsSince, pledge, read64, reader, ready, recipient, ROOM_KEY, setup, START, State, usd, viem, fhevm } from './fund.setup.js';
+import { assert, backers, balance, because, client, create, deliver, encryptPledge, FALSE_PROOF, finish, GOALS, liveCount, networkHelpers, NO, NOT_PUBLIC, NOT_YOURS, organiser, outsider, permissionsSince, pledge, publicResult, read64, reader, ready, recipient, ROOM_KEY, setup, START, State, usd, viem, fhevm } from './fund.setup.js';
 
 describe('Fund: paying someone', () => {
   it('takes money only from people whose condition was met, and refunds the rest', async () => {
@@ -37,7 +37,7 @@ describe('Fund: paying someone', () => {
     for (const [i, [amount]] of plan.entries()) assert.equal(await balance(s, backers[i]), i < 4 ? START - usd(amount) : START);
   });
 
-  it('refunds everybody, and shows only the failure, when no goal works', async () => {
+  it('refunds everybody, and shows no amounts, when no goal works', async () => {
     const s = await setup(4);
     const { id, closesAt } = await create(s);
     for (const [i, a] of [30, 30, 30, 5].entries()) await pledge(s, id, backers[i], usd(a), 0);
@@ -75,10 +75,40 @@ describe('Fund: paying someone', () => {
     for (const w of backers.slice(0, 4)) assert.equal(await balance(s, w), START);
   });
 
+  it('tells everyone how many pledges are real, after each one and at the end', async () => {
+    const s = await setup(8);
+    // The same eight pledges to both. Only the goals differ.
+    const pays = await create(s, { goals: [usd(100), usd(5000)] });
+    const fails = await create(s, { goals: [usd(4000), usd(5000)], closesIn: 3700 });
+    // Four are real, also the one whose goal is never reached. The others are empty, too small, more than the wallet has, and never to be taken.
+    const plan: [bigint, number][] = [[usd(40), 0], [usd(40), 0], [usd(40), 0], [usd(1), 1], [0n, 0], [usd(1) - 1n, 0], [START + 1n, 0], [usd(9), NO]];
+    const soFar = [1, 2, 3, 4, 4, 4, 4, 4];
+    for (const { id } of [pays, fails]) {
+      assert.equal(BigInt((await s.fund.read.getRound([id])).encRealPledges), 0n, 'nothing to read before the first pledge');
+      for (const [i, [amount, step]] of plan.entries()) {
+        await pledge(s, id, backers[i], amount, step);
+        assert.equal(await liveCount(s, id), soFar[i], `after pledge ${i + 1}`);
+      }
+    }
+    for (const [{ id, closesAt }, step] of [[pays, 1], [fails, 0]] as const) {
+      const before = await s.fund.read.getRound([id]);
+      assert.deepEqual([before.backers, before.counted, before.realPledges], [8, false, 0], 'the contract records it only with a proof');
+      assert.equal(await finish(s, id, closesAt), step);
+      const after = await s.fund.read.getRound([id]);
+      assert.deepEqual([after.backers, after.counted, after.realPledges], [8, true, 4]);
+      assert.equal(after.encRealPledges, before.encRealPledges, 'the same number that everyone could read before');
+      const [event] = await s.fund.getEvents.Counted({ roundId: id }, { fromBlock: 0n });
+      assert.equal(event.args.realPledges, 4);
+    }
+    assert.equal(await balance(s, recipient), usd(120));
+  });
+
   it('works when nobody pledges', async () => {
     const s = await setup(0);
     const { id, closesAt } = await create(s);
     assert.equal(await finish(s, id, closesAt), 0);
+    const r = await s.fund.read.getRound([id]);
+    assert.deepEqual([r.counted, r.realPledges], [true, 0]);
     await viem.assertions.revertWithCustomError(s.fund.write.deliver([id, [backers[0].account.address]]), s.fund, 'NothingToDeliver');
   });
 
@@ -151,14 +181,19 @@ describe('Fund: rules', () => {
     // Counting again would make the proof below useless, and later it would pay a second time.
     const settleAgain = () => viem.assertions.revertWithCustomError(s.fund.write.settle([id]), s.fund, 'WrongState');
     await settleAgain();
-    const { encStep } = await s.fund.read.getRound([id]);
-    const { clearValue, checkSignaturesArgs } = await fhevm.helpers.decryptPublicUint8WithSignatures({ euint8: encStep } as never);
-    assert.equal(Number(clearValue), 1);
-    const proof = checkSignaturesArgs.decryptionProof;
-    await assert.rejects(s.fund.write.publish([id, 2, proof]), FALSE_PROOF);
-    await assert.rejects(s.fund.write.publish([id, 0, proof]), FALSE_PROOF);
-    await s.fund.write.publish([id, 1, proof]);
-    await viem.assertions.revertWithCustomError(s.fund.write.publish([id, 1, proof]), s.fund, 'WrongState');
+    const { step, real, proof } = await publicResult(s, id);
+    assert.deepEqual([step, real], [1, 3]);
+    // A false goal, a false number of pledges, and the two mixed up.
+    for (const [a, b] of [[2, 3], [0, 3], [1, 4], [1, 2], [1, 0], [3, 1]]) await assert.rejects(s.fund.write.publish([id, a, b, proof]), FALSE_PROOF);
+    // Real proofs, but for one number only, or for both in the wrong order.
+    const { encStep, encRealPledges } = await s.fund.read.getRound([id]);
+    for (const encryptedValues of [[encStep], [encRealPledges], [encRealPledges, encStep]]) {
+      const other = await fhevm.client.decryptPublicValuesWithSignatures({ encryptedValues } as never);
+      await assert.rejects(s.fund.write.publish([id, 1, 3, other.checkSignaturesArgs.decryptionProof as `0x${string}`]), FALSE_PROOF);
+    }
+    assert.equal((await s.fund.read.getRound([id])).counted, false);
+    await s.fund.write.publish([id, 1, 3, proof]);
+    await viem.assertions.revertWithCustomError(s.fund.write.publish([id, 1, 3, proof]), s.fund, 'WrongState');
     await settleAgain();
     // Nobody can turn a paid round into a refund.
     await networkHelpers.time.increase(8 * 86_400);
@@ -176,6 +211,7 @@ describe('Fund: rules', () => {
     await s.fund.write.settle([id]);
     await networkHelpers.time.increaseTo(closesAt + BigInt(7 * 86400) + 1n);
     await s.fund.write.rescue([id], { account: outsider.account });
+    assert.equal((await s.fund.read.getRound([id])).counted, false, 'nobody checked how many were real');
     await deliver(s, id);
     for (const w of backers.slice(0, 3)) assert.equal(await balance(s, w), START);
   });
@@ -207,8 +243,12 @@ describe('Fund: rules', () => {
     const s = await setup(4);
     const start = (await client.getBlockNumber()) + 1n;
     const { id, closesAt } = await create(s, { roomBox: '0xabcd' });
-    for (const w of backers.slice(0, 3)) await pledge(s, id, w, usd(40), 0);
-    await pledge(s, id, backers[3], usd(500), NO);
+    const counts: string[] = [];
+    for (const [i, w] of backers.slice(0, 4).entries()) {
+      await (i < 3 ? pledge(s, id, w, usd(40), 0) : pledge(s, id, w, usd(500), NO));
+      counts.push((await s.fund.read.getRound([id])).encRealPledges);
+    }
+    assert.equal(new Set(counts).size, 4, 'a new number after every pledge');
     assert.equal(await finish(s, id, closesAt), 1);
     const { readers, from, everyone } = await permissionsSince(start);
     const r = await s.fund.read.getRound([id]);
@@ -220,7 +260,7 @@ describe('Fund: rules', () => {
       assert.deepEqual(from(s.fund.address, w), [p.amount, p.step, p.isIn, p.roomKey].sort());
     }
     assert.deepEqual(from(s.fund.address, recipient), [r.encTotal]);
-    assert.deepEqual(everyone, [r.encStep], 'only the goal that was reached becomes public');
+    assert.deepEqual(everyone, [...counts, r.encStep, counts[3]], 'only the number of real pledges and the goal that was reached become public');
   });
 
   it('stays inside the network limits', async () => {
@@ -237,9 +277,8 @@ describe('Fund: rules', () => {
     await cost('pledge, 8 goals', hash!);
     await networkHelpers.time.increaseTo(closesAt + 1n);
     await cost('settle', await s.fund.write.settle([id]));
-    const { encStep } = await s.fund.read.getRound([id]);
-    const r = await fhevm.helpers.decryptPublicUint8WithSignatures({ euint8: encStep } as never);
-    await cost('publish', await s.fund.write.publish([id, 8, r.checkSignaturesArgs.decryptionProof]));
+    const { step, real, proof } = await publicResult(s, id);
+    await cost('publish', await s.fund.write.publish([id, step, real, proof]));
     await cost('deliver to 8', await s.fund.write.deliver([id, backers.slice(0, 8).map((w) => w.account.address)]));
     await deliver(s, id);
     assert.equal(await balance(s, recipient), usd(320));

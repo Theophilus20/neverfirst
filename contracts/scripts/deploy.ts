@@ -28,7 +28,10 @@ async function standIns(): Promise<{ token: Address; pairFactory: Address }> {
 const { token, pairFactory } = chainId === 97 ? TESTNET : await standIns();
 const factory = await viem.deployContract('RoundFactory');
 console.log(`Round factory is at ${factory.address}`);
-const fund = await viem.deployContract('NeverfirstFund', [token, pairFactory, factory.address]);
+// On BNB testnet only Binance can hand out its BAB badge, so rounds there use a stand-in that anyone can take.
+const badge = await viem.deployContract('TestBadge');
+console.log(`Test badge is at ${badge.address}`);
+const fund = await viem.deployContract('NeverfirstFund', [token, pairFactory, factory.address, badge.address]);
 console.log(`Neverfirst is at ${fund.address}`);
 
 const name = chainId === 97 ? 'bnbTestnet' : 'local';

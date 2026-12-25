@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { AddMoney } from '@/components/AddMoney';
 import { PageHead } from '@/components/PageHead';
+import { Suggested } from '@/components/Suggested';
 import { Arrived, Unfinished, withdrawSteps } from '@/components/Unfinished';
 import { dollars, explain, getMoney, readPrivateBalance, removePrivateMoney, usd, type Connection, type Money, type Withdrawn } from '@/lib/fund';
 import { useText } from '@/lib/i18n';
@@ -64,6 +65,7 @@ function Purse({ connection }: { connection: Connection }) {
         <form onSubmit={remove}>
           <div className="field"><label htmlFor="remove">{m.amount}</label>
             <div className="inline"><input id="remove" className="short" type="number" step="any" value={amount} onChange={(e) => setAmount(e.target.value)} /><button className="button" disabled={!!busy || !(Number(amount) > 0)}>{m.remove}</button></div>
+            <Suggested most={secret} onPick={setAmount} disabled={!!busy} />
           </div>
         </form>
         {done && <Arrived {...done} />}

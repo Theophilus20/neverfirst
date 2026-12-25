@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import { parseUnits } from 'viem';
-import { assert, backers, balance, because, BLOCKED, client, create, deliver, FALSE_PROOF, fhevm, finish, networkHelpers, organiser, outsider, pledge, publicProof64, recipient, setup, START, State, usd, viem, waiting } from './fund.setup.js';
+import { assert, backers, balance, because, BLOCKED, client, create, deliver, FALSE_PROOF, fhevm, finish, networkHelpers, organiser, outsider, pledge, publicProof64, publicResult, recipient, setup, START, State, usd, viem, waiting } from './fund.setup.js';
 
 const at = (i: number) => backers[i].account.address;
 const fails = (p: Promise<unknown>, contract: unknown, name: string) => viem.assertions.revertWithCustomError(p as never, contract as never, name);
@@ -54,9 +54,9 @@ describe('Fund: sending results', () => {
     await fails(s.fund.write.deliver([id, [at(3)]]), s.fund, 'WrongState');
     await networkHelpers.time.increaseTo(closesAt + 1n);
     await s.fund.write.settle([id]);
-    const { encStep } = await s.fund.read.getRound([id]);
-    const goal = await fhevm.helpers.decryptPublicUint8WithSignatures({ euint8: encStep } as never);
-    await s.fund.write.publish([id, 0, goal.checkSignaturesArgs.decryptionProof]);
+    const result = await publicResult(s, id);
+    assert.deepEqual([result.step, result.real], [0, 1], 'the empty pledges are found out');
+    await s.fund.write.publish([id, 0, 1, result.proof]);
     // The last one takes their own money home without paying for the rest. Twice in the list still means once.
     await s.fund.write.deliver([id, [at(3), at(3), outsider.account.address]], { account: backers[3].account });
     assert.equal(await balance(s, backers[3]), START);
@@ -79,13 +79,12 @@ describe('Fund: sending results', () => {
     for (const { id } of [a, b]) for (const w of backers.slice(0, 3)) await pledge(s, id, w, usd(50), 0);
     await networkHelpers.time.increaseTo(b.closesAt + 1n);
     for (const { id } of [a, b]) await s.fund.write.settle([id]);
-    const { encStep } = await s.fund.read.getRound([a.id]);
-    const good = await fhevm.helpers.decryptPublicUint8WithSignatures({ euint8: encStep } as never);
-    assert.equal(Number(good.clearValue), 1);
-    await assert.rejects(s.fund.write.publish([b.id, 1, good.checkSignaturesArgs.decryptionProof]), FALSE_PROOF);
-    await assert.rejects(s.fund.write.publish([a.id, 1, '0x']), because('EmptyDecryptionProof()'));
-    await assert.rejects(s.fund.write.publish([a.id, 1, '0x00']), because('KMSZeroSignature()'));
-    await s.fund.write.publish([a.id, 1, good.checkSignaturesArgs.decryptionProof]);
+    const good = await publicResult(s, a.id);
+    assert.deepEqual([good.step, good.real], [1, 3]);
+    await assert.rejects(s.fund.write.publish([b.id, 1, 3, good.proof]), FALSE_PROOF);
+    await assert.rejects(s.fund.write.publish([a.id, 1, 3, '0x']), because('EmptyDecryptionProof()'));
+    await assert.rejects(s.fund.write.publish([a.id, 1, 3, '0x00']), because('KMSZeroSignature()'));
+    await s.fund.write.publish([a.id, 1, 3, good.proof]);
   });
 
   it('refuses to pay an address that would lock the money', async () => {
@@ -118,9 +117,8 @@ describe('Fund: sending results', () => {
     await check('pledge', hash);
     await networkHelpers.time.increaseTo(closesAt + 1n);
     await check('settle', await s.fund.write.settle([id]));
-    const { encStep } = await s.fund.read.getRound([id]);
-    const goal = await fhevm.helpers.decryptPublicUint8WithSignatures({ euint8: encStep } as never);
-    await check('publish', await s.fund.write.publish([id, 8, goal.checkSignaturesArgs.decryptionProof]));
+    const { step, real, proof } = await publicResult(s, id);
+    await check('publish', await s.fund.write.publish([id, step, real, proof]));
     const total = await publicProof64((await s.fund.read.getRound([id])).unwrapId);
     await check('open the pool', await s.fund.write.openPool([id, total.value, total.proof], { gas: 14_000_000n }));
     await check('send 6 results', await s.fund.write.deliver([id, backers.slice(0, 6).map((w) => w.account.address)]));
